@@ -93,15 +93,20 @@ jobs:
           set -Eeuo pipefail
           # updpkgsums re-hashes every source. Hand-computing only the tarball leaves the
           # per-tag LICENSE-MIT hash stale the first time upstream touches that file.
-          docker run --rm -i -v "$PWD:/pkg" -w /pkg \
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
           pacman -Syu --noconfirm --needed pacman-contrib >/dev/null
           useradd -m builder
           chown -R builder:builder /pkg
           su builder -s /bin/bash -c 'updpkgsums && makepkg --printsrcinfo > .SRCINFO'
-          chown -R "$HOST_UID:$HOST_GID" /pkg
           CTR
+          cp "$stage/PKGBUILD" "$stage/.SRCINFO" .
           git --no-pager diff --stat
 
       # Warn-only per the AUR conventions. It reuses the image the previous step already
@@ -111,9 +116,14 @@ jobs:
         continue-on-error: true
         run: |
           set -Eeuo pipefail
-          docker run --rm -i -v "$PWD:/pkg" -w /pkg \
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
           pacman -Syu --noconfirm --needed namcap >/dev/null
           useradd -m builder
           chown -R builder:builder /pkg
@@ -124,13 +134,44 @@ jobs:
           namcap PKGBUILD || true
           echo "--- namcap package ---"
           namcap ./*.pkg.tar.zst || true
-          chown -R "$HOST_UID:$HOST_GID" /pkg
           CTR
 
-      # Unconditional on purpose. Gating this on `update` let one AUR outage strand the
-      # package forever: the GitHub push had already advanced pkgver, so every later run
-      # read update=false and skipped the publish. It self-noops when the AUR is in sync.
+      # Every default-branch run rebuilds .SRCINFO from PKGBUILD, bump or not, so a
+      # PKGBUILD edited by hand on GitHub never goes out with an outdated .SRCINFO.
+      # Checksums are verified here but refreshed only by the bump step above.
+      - name: Rewrite .SRCINFO
+        if: github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch
+        run: |
+          set -Eeuo pipefail
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
+          useradd -m builder
+          chown -R builder:builder /pkg
+          su builder -s /bin/bash -c 'makepkg --verifysource && makepkg --printsrcinfo > .SRCINFO'
+          CTR
+          cp "$stage/.SRCINFO" .
+
+      - name: Note non-default branch
+        if: github.event.repository.default_branch != '' && github.ref_name != github.event.repository.default_branch
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: echo "this run publishes nothing (ref $REF_NAME is not the default branch $DEFAULT_BRANCH)"
+
+      # Runs on every default-branch run, bump or not. Gating this on `update` let one AUR
+      # outage strand the package forever: the GitHub push had already advanced pkgver, so
+      # every later run read update=false and skipped the publish. It self-noops when the
+      # AUR is in sync. A schedule event carries no repository payload, so
+      # github.event.repository.default_branch is empty there; schedules only run on the
+      # default branch anyway.
       - name: Publish to AUR
+        if: github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
@@ -179,6 +220,24 @@ jobs:
           # The AUR takes short maintenance windows that read as a hard clone failure.
           retry clone_aur
 
+          # Never move the AUR backwards: if its pkgver-pkgrel is ahead of the tree's
+          # (someone published past GitHub, or upstream withdrew a version), stop red.
+          # pkgrel and epoch are part of the version so a hand bump on the AUR is not
+          # overwritten; vercmp is pacman's own order (sort -V disagrees with it).
+          aur_ver=$(grep '^pkgver=' /tmp/aur-repo/PKGBUILD | cut -d= -f2)
+          aur_rel=$(grep '^pkgrel=' /tmp/aur-repo/PKGBUILD | cut -d= -f2)
+          aur_epoch=$(sed -n 's/^epoch=//p' /tmp/aur-repo/PKGBUILD)
+          our_ver=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          our_rel=$(grep '^pkgrel=' PKGBUILD | cut -d= -f2)
+          our_epoch=$(sed -n 's/^epoch=//p' PKGBUILD)
+          aur_version="${aur_epoch:+$aur_epoch:}$aur_ver-$aur_rel"
+          our_version="${our_epoch:+$our_epoch:}$our_ver-$our_rel"
+          order=$(docker run --rm archlinux:base-devel vercmp "$aur_version" "$our_version")
+          if [[ "$order" == 1 ]]; then
+            echo "::error::AUR is ahead of GitHub: AUR has $aur_version, tree has $our_version; refusing to publish an older version"
+            exit 1
+          fi
+
           cp PKGBUILD .SRCINFO /tmp/aur-repo/
           cd /tmp/aur-repo
           git config user.name "$AUR_USERNAME"
@@ -196,7 +255,7 @@ jobs:
 
       # Last, so main never advertises a version the AUR does not have.
       - name: Commit and push changes
-        if: steps.check.outputs.update == 'true'
+        if: steps.check.outputs.update == 'true' && (github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch)
         env:
           VER: ${{ steps.check.outputs.ver }}
         run: |
